@@ -9,7 +9,6 @@
 //! then removed.
 
 use alloc::collections::BinaryHeap;
-use core::debug_assert_matches;
 
 use super::allocations::Allocations;
 use super::move_resolver::{Edit, MoveResolver};
@@ -161,7 +160,7 @@ impl DeadSpillElimination {
                 match op.kind() {
                     OperandKind::Def(_) | OperandKind::EarlyDef(_) => self.live.remove(slot),
                     OperandKind::DefGroup(_) | OperandKind::EarlyDefGroup(_) => {
-                        debug_assert_matches!(alloc.kind(), AllocationKind::PhysReg(_));
+                        debug_assert!(matches!(alloc.kind(), AllocationKind::PhysReg(_)));
                     }
                     OperandKind::Use(_)
                     | OperandKind::UseGroup(_)
@@ -175,7 +174,7 @@ impl DeadSpillElimination {
                 match op.kind() {
                     OperandKind::Use(_) => self.live.insert(slot),
                     OperandKind::UseGroup(_) => {
-                        debug_assert_matches!(alloc.kind(), AllocationKind::PhysReg(_));
+                        debug_assert!(matches!(alloc.kind(), AllocationKind::PhysReg(_)));
                     }
                     OperandKind::Def(_)
                     | OperandKind::EarlyDef(_)
