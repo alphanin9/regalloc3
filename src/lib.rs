@@ -244,7 +244,7 @@ impl RegisterAllocator {
             &mut self.allocator.empty_segments,
             func,
             reginfo,
-        );
+        )?;
 
         // Coalesce SSA values into non-overlapping sets to eliminate
         // unnecessary move instructions.
@@ -468,9 +468,11 @@ impl Default for Options {
 
 /// Error returned by the register allocator if allocation is impossible.
 ///
-/// This does not cover errors which are returned by the register info and
-/// function validators. If invalid inputs are given then register allocation
-/// may panic or not terminate.
+/// This does not cover the full set of errors reported by the register info
+/// and function validators — for those, run [`debug_utils::validate_function`]
+/// and [`debug_utils::validate_reginfo`]. Invalid input may still fail to
+/// terminate, but a condition the allocator detects while building live ranges
+/// is reported as [`RegAllocError::MalformedFunction`] rather than panicking.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RegAllocError {
@@ -487,6 +489,17 @@ pub enum RegAllocError {
     /// E.g. number of virtual registers, total number of operands in the
     /// function, etc.
     FunctionTooBig,
+
+    /// The input function is malformed in a way the allocator detects while
+    /// building live ranges.
+    ///
+    /// The validators in [`debug_utils`] cover the full set of input
+    /// invariants and give better diagnostics. This variant exists so that a
+    /// condition the allocator *itself* trips over is reported as an error
+    /// rather than a panic — which matters for a client that cannot afford to
+    /// validate every function, and doubly so under `panic = "abort"`, where
+    /// one malformed function would otherwise take down the whole process.
+    MalformedFunction(&'static str),
 }
 
 impl fmt::Display for RegAllocError {
@@ -497,6 +510,9 @@ impl fmt::Display for RegAllocError {
             }
             RegAllocError::FunctionTooBig => {
                 write!(f, "function size exceeded implementation limits")
+            }
+            RegAllocError::MalformedFunction(what) => {
+                write!(f, "malformed input function: {what}")
             }
         }
     }

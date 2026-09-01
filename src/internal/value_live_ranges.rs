@@ -20,6 +20,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use core::iter;
+
+use crate::RegAllocError;
 use core::ops::{Index, IndexMut};
 
 use smallvec::SmallVec;
@@ -218,7 +220,7 @@ impl ValueLiveRanges {
         empty_segments: &mut Vec<ValueSegment>,
         func: &impl Function,
         reginfo: &impl RegInfo,
-    ) {
+    ) -> Result<(), RegAllocError> {
         uses.clear();
         hints.clear(func);
         reg_matrix.clear();
@@ -241,7 +243,7 @@ impl ValueLiveRanges {
 
         // Compute live ranges for values and collect uses from instruction
         // operands.
-        ctx.collect_uses();
+        ctx.collect_uses()?;
 
         // Sort hints from fixed defs/uses so that we can efficiently do range
         // queries on them later.
@@ -253,6 +255,8 @@ impl ValueLiveRanges {
         }
 
         self.dump(uses);
+
+        Ok(())
     }
 
     /// Dumps the value live ranges to the log.
@@ -286,7 +290,7 @@ struct Context<'a, F, R> {
 
 impl<F: Function, R: RegInfo> Context<'_, F, R> {
     /// Iterate over all blocks and instructions to collect value uses.
-    fn collect_uses(&mut self) {
+    fn collect_uses(&mut self) -> Result<(), RegAllocError> {
         // Walk over all value uses and definitions.
         for block in self.func.blocks() {
             let block_insts = self.func.block_insts(block);
@@ -315,7 +319,7 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
 
                 let operands = self.func.inst_operands(inst);
                 for (slot, &operand) in operands.iter().enumerate() {
-                    self.process_operand(inst, slot as u16, operand);
+                    self.process_operand(inst, slot as u16, operand)?;
                 }
 
                 // Reserve fixed ranges for instruction clobbers.
@@ -334,9 +338,11 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
             for &value in self.func.jump_blockparams(block) {
                 trace!("Processing outgoing blockparam {value} in {block}");
                 stat!(self.stats, blockparam_out);
-                self.value_use(value, block_insts.last(), UseKind::BlockparamOut {});
+                self.value_use(value, block_insts.last(), UseKind::BlockparamOut {})?;
             }
         }
+
+        Ok(())
     }
 
     /// Scans the operand list of an instruction to find input values whose
@@ -491,7 +497,12 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
     /// - Set the relevant allocation in the allocation map in advance.
     /// - Mark the fixed portion of the live range as reserved in the
     ///   `RegMatrix`.
-    fn process_operand(&mut self, inst: Inst, slot: u16, operand: Operand) {
+    fn process_operand(
+        &mut self,
+        inst: Inst,
+        slot: u16,
+        operand: Operand,
+    ) -> Result<(), RegAllocError> {
         trace!("Processing {inst}[{slot}]: {operand}");
         match (operand.kind(), operand.constraint()) {
             (OperandKind::Def(value), OperandConstraint::Class(class)) => {
@@ -575,9 +586,9 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
                             class,
                             group_index: 0,
                         },
-                    );
+                    )?;
                 } else {
-                    self.value_use(value, inst, UseKind::ClassUse { slot, class });
+                    self.value_use(value, inst, UseKind::ClassUse { slot, class })?;
                 }
             }
             (OperandKind::Use(value), OperandConstraint::Fixed(reg)) => {
@@ -591,7 +602,7 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
                         value,
                     );
                 }
-                let value_info = self.value_use(value, inst, UseKind::FixedUse { reg });
+                let value_info = self.value_use(value, inst, UseKind::FixedUse { reg })?;
                 let blockparam_idx = value_info
                     .blockparam_idx
                     .filter(|_| inst == value_info.def_range.from.inst());
@@ -671,7 +682,7 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
                                 class,
                                 group_index: idx as u8,
                             },
-                        );
+                        )?;
                     } else {
                         self.value_use(
                             value,
@@ -681,7 +692,7 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
                                 class,
                                 group_index: idx as u8,
                             },
-                        );
+                        )?;
                     }
                 }
             }
@@ -732,6 +743,8 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
                 OperandConstraint::Class(_) | OperandConstraint::Reuse(_),
             ) => unreachable!(),
         }
+
+        Ok(())
     }
 
     /// Visits the definition of a value.
@@ -770,7 +783,12 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
     }
 
     /// Visits a use of a value.
-    fn value_use(&mut self, value: Value, inst: Inst, use_kind: UseKind) -> &ValueInfo {
+    fn value_use(
+        &mut self,
+        value: Value,
+        inst: Inst,
+        use_kind: UseKind,
+    ) -> Result<&ValueInfo, RegAllocError> {
         trace!("{value} use at {inst} with {use_kind}");
 
         // Add the use to the linked list of uses for this value.
@@ -781,15 +799,19 @@ impl<F: Function, R: RegInfo> Context<'_, F, R> {
             },
             next: None.into(),
         });
-        let value_info = self.value_live_ranges.value_info[value]
-            .as_mut()
-            .expect("use before def");
+        // A use whose value has no definition recorded yet. This is a malformed input
+        // function — `debug_utils::validate_function` reports it precisely — but the allocator
+        // reaches it first, so report it rather than panicking: under `panic = "abort"` a panic
+        // here takes down the whole process for one bad function.
+        let Some(value_info) = self.value_live_ranges.value_info[value].as_mut() else {
+            return Err(RegAllocError::MalformedFunction("use before def"));
+        };
         let tail = &mut self.value_live_ranges.use_list_entries[value_info.use_list_tail];
         debug_assert!(tail.next.is_none());
         tail.next = Some(next).into();
         value_info.use_list_tail = next;
 
-        value_info
+        Ok(value_info)
     }
 
     /// Calculates the live-in/live-out bitsets for each block of the value's
